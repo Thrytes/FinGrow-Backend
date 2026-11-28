@@ -1688,6 +1688,140 @@ async function handleProfileDocuments(request, response, profileId, database) {
   return json(response, 200, { ok: true, id: docId, sha256, profileId: resolvedProfileId })
 }
 
+async function handleCardUrlAnalyze(request, response, body, database) {
+  const user = await authUser(request, database).catch(() => null)
+  const rawUrl = cleanText(body?.url, 1000)
+  if (!rawUrl) {
+    return json(response, 400, { ok: false, error: 'Paste a valid card product URL to analyze.' })
+  }
+  let parsedUrl
+  try {
+    parsedUrl = new URL(rawUrl)
+  } catch {
+    return json(response, 400, { ok: false, error: 'Invalid URL format.' })
+  }
+  if (!['http:', 'https:'].includes(parsedUrl.protocol)) {
+    return json(response, 400, { ok: false, error: 'Only http and https URLs are supported.' })
+  }
+  const host = parsedUrl.hostname.toLowerCase()
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '::1' ||
+    host.startsWith('10.') ||
+    host.startsWith('192.168.') ||
+    host.startsWith('169.254.') ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+  ) {
+    return json(response, 400, { ok: false, error: 'Private or local network URLs are not allowed.' })
+  }
+
+  let html = ''
+  try {
+    const pageRes = await fetch(parsedUrl.toString(), {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+      signal: AbortSignal.timeout(12000),
+    })
+    if (!pageRes.ok) {
+      return json(response, 502, {
+        ok: false,
+        error: `Could not fetch card page (HTTP ${pageRes.status}). Enter card details manually or try another URL.`,
+      })
+    }
+    html = await pageRes.text()
+  } catch {
+    return json(response, 502, {
+      ok: false,
+      error: 'Unable to reach the card URL right now. Check the link or enter details manually.',
+    })
+  }
+
+  const ogMatch =
+    /<meta[^>]+(?:property|name)=["'](?:og:image|twitter:image)["'][^>]+content=["']([^"']+)["']/i.exec(html) ||
+    /<meta[^>]+content=["']([^"']+)["'][^>]+(?:property|name)=["'](?:og:image|twitter:image)["']/i.exec(html)
+  let cardImageUrl = null
+  if (ogMatch?.[1]) {
+    try {
+      cardImageUrl = new URL(ogMatch[1], parsedUrl.toString()).toString()
+    } catch {
+      cardImageUrl = null
+    }
+  }
+
+  const titleMatch = /<title[^>]*>([^<]+)<\/title>/i.exec(html)
+  const pageTitle = cleanText(titleMatch?.[1] || '', 180)
+  const strippedText = cleanText(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/\s+/g, ' '),
+    6500,
+  )
+
+  const prompt = `You are FinGrowVL, a credit card analyst. Analyze this card product page and extract exact reward rules, cashback/points calculation, network, and monthly cap/limit if mentioned.
+URL: ${parsedUrl.toString()}
+Title: ${pageTitle}
+Hint nickname: ${cleanText(body?.nickname, 80)}
+Hint issuer: ${cleanText(body?.issuer, 80)}
+Page text:
+${strippedText}
+
+Return strict JSON:
+{
+  "nickname": string,
+  "issuer": string,
+  "network": "visa" | "mastercard" | "rupay" | "amex" | "other",
+  "monthlyLimitInr": number | null,
+  "rewardRateSummary": string,
+  "rewardPointsPer100": number | null,
+  "rewardPointValue": number | null,
+  "rewardRules": string
+}`
+
+  const aiConsent = user ? hasAIProcessingConsent(user) : false
+  const ollamaResult = await callOllamaJson(prompt, null, 90000)
+  const aiResult = ollamaResult || (aiConsent ? await callGeminiJson(prompt) : null)
+  if (!aiResult || typeof aiResult !== 'object') {
+    return json(response, 503, {
+      ok: false,
+      cardImageUrl,
+      error:
+        'FinGrow AI is temporarily unavailable while our model service reconnects. This will be fixed within minutes—please try again shortly.',
+    })
+  }
+
+  const net = String(aiResult.network || '').toLowerCase()
+  const network = ['visa', 'mastercard', 'rupay', 'amex', 'other'].includes(net) ? net : 'visa'
+  return json(response, 200, {
+    ok: true,
+    cardImageUrl,
+    analysis: {
+      nickname: cleanText(aiResult.nickname || pageTitle, 60),
+      issuer: cleanText(aiResult.issuer, 60),
+      network,
+      monthlyLimitInr:
+        Number.isFinite(Number(aiResult.monthlyLimitInr)) && Number(aiResult.monthlyLimitInr) > 0
+          ? Number(aiResult.monthlyLimitInr)
+          : null,
+      rewardRateSummary: cleanText(aiResult.rewardRateSummary, 220),
+      rewardPointsPer100:
+        Number.isFinite(Number(aiResult.rewardPointsPer100)) && Number(aiResult.rewardPointsPer100) >= 0
+          ? Number(aiResult.rewardPointsPer100)
+          : null,
+      rewardPointValue:
+        Number.isFinite(Number(aiResult.rewardPointValue)) && Number(aiResult.rewardPointValue) >= 0
+          ? Number(aiResult.rewardPointValue)
+          : null,
+      rewardRules: cleanText(aiResult.rewardRules, 1200),
+    },
+  })
+}
+
 async function handleAiChat(request, response, body, database) {
   const user = await authUser(request, database).catch(() => null)
 
@@ -1835,6 +1969,9 @@ async function route(request, response, database) {
   }
   if (request.method === 'POST' && pathname === '/v1/insights/chat') {
     return handleAiChat(request, response, await readJson(request), database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/cards/analyze-url') {
+    return handleCardUrlAnalyze(request, response, await readJson(request), database)
   }
   if (request.method === 'POST' && pathname === '/v1/mobile/sms/parse') {
     return handleMobileSmsParse(request, response, await readJson(request), database)
