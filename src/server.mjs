@@ -1317,39 +1317,56 @@ async function handleMarketSearch(request, response, url, database) {
 
   const query = cleanText(url.searchParams.get('q'), 80)
   const kind = cleanText(url.searchParams.get('kind'), 16).toLowerCase() || 'all'
+  const market = cleanText(url.searchParams.get('market'), 16).toLowerCase() || 'all'
   if (query.length < 2) return json(response, 200, { ok: true, results: [] })
 
   const results = []
-  const wantYahoo = kind === 'all' || kind === 'stock' || kind === 'etf' || kind === 'gold' || kind === 'bond'
+  const wantYahoo = ['all', 'stock', 'etf', 'gold', 'silver', 'crypto', 'reit', 'bond'].includes(kind)
   const wantMf = kind === 'all' || kind === 'mf'
 
   const tasks = []
   if (wantYahoo) {
     tasks.push(
       fetch(
-        `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=8&newsCount=0`,
+        `https://query1.finance.yahoo.com/v1/finance/search?q=${encodeURIComponent(query)}&quotesCount=12&newsCount=0`,
         { headers: { 'User-Agent': 'FinGrow/1.0', Accept: 'application/json' }, signal: AbortSignal.timeout(5000) },
       )
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           const quotes = Array.isArray(data?.quotes) ? data.quotes : []
-          for (const item of quotes.slice(0, 8)) {
+          for (const item of quotes.slice(0, 12)) {
             if (!item?.symbol) continue
-            const assetType = inferAssetTypeFromQuote(item)
+            const sym = String(item.symbol)
+            const exch = cleanText(item.exchDisp || item.exchange || '', 24)
+            const isIndia = sym.endsWith('.NS') || sym.endsWith('.BO') || /nse|bse|nsi|bom/i.test(exch)
+            const isUs = !isIndia && (/nasdaq|nyse|nms|nyq|ase|pcx|us/i.test(exch) || !sym.includes('.'))
+            if (market === 'india' && !isIndia) continue
+            if (market === 'us' && !isUs) continue
+
+            let assetType = inferAssetTypeFromQuote(item)
+            if (kind === 'crypto' && String(item.quoteType || '').toUpperCase() === 'CRYPTOCURRENCY') {
+              assetType = 'crypto'
+            } else if (kind === 'silver' && /silver/i.test(String(item.shortname || item.longname || sym))) {
+              assetType = 'silver'
+            } else if (kind === 'reit' && /reit/i.test(String(item.shortname || item.longname || sym))) {
+              assetType = 'reit'
+            }
             if (kind !== 'all' && kind !== assetType) continue
+
             results.push({
-              symbol: String(item.symbol),
-              name: cleanText(item.shortname || item.longname || item.symbol, 120),
+              symbol: sym,
+              name: cleanText(item.shortname || item.longname || sym, 120),
               assetType,
-              exchange: cleanText(item.exchDisp || item.exchange || 'NSE', 20),
-              currency: String(item.symbol).endsWith('.NS') || String(item.symbol).endsWith('.BO') ? 'INR' : 'USD',
+              exchange: exch || (isIndia ? 'NSE' : 'NASDAQ'),
+              marketRegion: isIndia ? 'Indian Market' : 'US / Global Market',
+              currency: isIndia ? 'INR' : 'USD',
             })
           }
         })
         .catch(() => {}),
     )
   }
-  if (wantMf) {
+  if (wantMf && market !== 'us') {
     tasks.push(
       fetch(`https://api.mfapi.in/mf/search?q=${encodeURIComponent(query)}`, {
         headers: { Accept: 'application/json' },
@@ -1358,13 +1375,14 @@ async function handleMarketSearch(request, response, url, database) {
         .then((res) => (res.ok ? res.json() : null))
         .then((data) => {
           const rows = Array.isArray(data) ? data : []
-          for (const row of rows.slice(0, 8)) {
+          for (const row of rows.slice(0, 10)) {
             if (!row?.schemeCode || !row?.schemeName) continue
             results.push({
               symbol: `MF:${row.schemeCode}`,
               name: cleanText(row.schemeName, 140),
               assetType: 'mf',
               exchange: 'AMFI',
+              marketRegion: 'Indian Market',
               currency: 'INR',
               schemeCode: String(row.schemeCode),
             })
@@ -1375,7 +1393,7 @@ async function handleMarketSearch(request, response, url, database) {
   }
 
   await Promise.all(tasks)
-  return json(response, 200, { ok: true, results: results.slice(0, 15) })
+  return json(response, 200, { ok: true, results: results.slice(0, 18) })
 }
 
 async function handleMarketQuotes(request, response, body, database) {
@@ -1418,15 +1436,32 @@ async function handleMarketQuotes(request, response, body, database) {
   )
 
   const fxRates = { INR: 1, USD: 84.5, EUR: 91.0 }
+  let metals = { gold24kPer10gMinor: 0, gold22kPer10gMinor: 0, silverPer10gMinor: 0 }
   try {
-    const usdInr = await fetchYahooQuote('USDINR=X')
+    const [usdInr, goldOz, silverOz] = await Promise.all([
+      fetchYahooQuote('USDINR=X').catch(() => null),
+      fetchYahooQuote('GC=F').catch(() => null),
+      fetchYahooQuote('SI=F').catch(() => null),
+    ])
     if (usdInr?.priceMinor) fxRates.USD = Number((usdInr.priceMinor / 100).toFixed(4))
+    if (goldOz?.priceMinor) {
+      const goldUsdPerGram = (goldOz.priceMinor / 100) / 31.1034768
+      const inr24kPer10g = goldUsdPerGram * fxRates.USD * 10 * 1.06
+      metals.gold24kPer10gMinor = Math.round(inr24kPer10g * 100)
+      metals.gold22kPer10gMinor = Math.round(inr24kPer10g * 0.916 * 100)
+    }
+    if (silverOz?.priceMinor) {
+      const silverUsdPerGram = (silverOz.priceMinor / 100) / 31.1034768
+      const inrSilverPer10g = silverUsdPerGram * fxRates.USD * 10 * 1.06
+      metals.silverPer10gMinor = Math.round(inrSilverPer10g * 100)
+    }
   } catch {}
 
   return json(response, 200, {
     ok: true,
     fetchedAt: new Date().toISOString(),
     fxRates,
+    metals,
     quotes,
   })
 }
@@ -1721,14 +1756,11 @@ async function handleAiChat(request, response, body, database) {
     reply = cleanText(aiResult.reply, 8000)
     source = ollamaResult ? 'ollama' : 'gemini'
   } else {
-    const balance = Math.round(Number(summary.totalBalanceMinor || 0) / 100)
-    const income = Math.round(Number(summary.monthlyIncomeMinor || 0) / 100)
-    const expense = Math.round(Number(summary.monthlyExpenseMinor || 0) / 100)
-    const overdue = Math.round(Number(summary.overdueMinor || 0) / 100)
-    reply =
-      overdue > 0
-        ? `Based on your workspace (liquid balance ${balance}, income ${income}, expense ${expense}), prioritize clearing ${overdue} in overdue dues first, then allocate surplus toward your savings/investment goals.`
-        : `Based on your workspace (liquid balance ${balance}, monthly income ${income}, expense ${expense}), your net monthly surplus is ${income - expense}. Connect an LLM key (GEMINI_API_KEY) on the backend later to enable full conversational AI answers.`
+    return json(response, 503, {
+      ok: false,
+      error:
+        'FinGrow AI is temporarily unavailable while our model service reconnects. This will be fixed within minutes—please try again shortly.',
+    })
   }
 
   return json(response, 200, {
