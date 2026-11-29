@@ -529,6 +529,306 @@ async function handleConsent(request, response, body, database) {
   return json(response, 200, { ok: true, consentedAt: new Date(now).toISOString() })
 }
 
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'
+
+function base32Encode(buffer) {
+  let bits = 0
+  let value = 0
+  let output = ''
+  for (let i = 0; i < buffer.length; i += 1) {
+    value = (value << 8) | buffer[i]
+    bits += 8
+    while (bits >= 5) {
+      output += BASE32_ALPHABET[(value >>> (bits - 5)) & 31]
+      bits -= 5
+    }
+  }
+  if (bits > 0) {
+    output += BASE32_ALPHABET[(value << (5 - bits)) & 31]
+  }
+  return output
+}
+
+function base32Decode(input) {
+  const clean = String(input || '').toUpperCase().replace(/=+$/, '').replace(/[^A-Z2-7]/g, '')
+  let bits = 0
+  let value = 0
+  const bytes = []
+  for (let i = 0; i < clean.length; i += 1) {
+    const idx = BASE32_ALPHABET.indexOf(clean[i])
+    if (idx === -1) continue
+    value = (value << 5) | idx
+    bits += 5
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 255)
+      bits -= 8
+    }
+  }
+  return Buffer.from(bytes)
+}
+
+function generateTotpSecret() {
+  return base32Encode(randomBytes(20))
+}
+
+function generateTotpCode(secret, timeMs = Date.now(), step = 30) {
+  const key = base32Decode(secret)
+  const counter = Math.floor(timeMs / 1000 / step)
+  const counterBuf = Buffer.alloc(8)
+  counterBuf.writeBigUInt64BE(BigInt(counter))
+  const hmac = createHmac('sha1', key).update(counterBuf).digest()
+  const offset = hmac[hmac.length - 1] & 0x0f
+  const binary =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff)
+  return String(binary % 1_000_000).padStart(6, '0')
+}
+
+function verifyTotpCode(code, secret) {
+  const clean = String(code || '').replace(/\s+/g, '')
+  if (!/^\d{6}$/.test(clean) || !secret) return false
+  const now = Date.now()
+  for (let drift = -1; drift <= 1; drift += 1) {
+    const expected = generateTotpCode(secret, now + drift * 30_000)
+    if (timingSafeEqual(Buffer.from(clean), Buffer.from(expected))) return true
+  }
+  return false
+}
+
+function generateBackupCodes(count = 10) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+  const codes = []
+  for (let i = 0; i < count; i += 1) {
+    let raw = ''
+    const bytes = randomBytes(8)
+    for (let j = 0; j < 8; j += 1) {
+      raw += chars[bytes[j] % chars.length]
+    }
+    codes.push(`${raw.slice(0, 4)}-${raw.slice(4)}`)
+  }
+  return codes
+}
+
+function hashBackupCode(code) {
+  const normalized = String(code || '').toUpperCase().replace(/[^A-Z0-9]/g, '')
+  return createHash('sha256').update(normalized).digest('hex')
+}
+
+async function verifyUserTwoFactor(user, body, database) {
+  const row = await database.get('SELECT * FROM user_2fa WHERE user_id = ?', user.id)
+  if (!row || (!row.totp_enabled && !row.email_otp_enabled)) {
+    return { required: false, ok: true }
+  }
+
+  const code = cleanText(body?.twoFactorCode || body?.code, 32)
+  const challengeId = cleanText(body?.twoFactorChallengeId || body?.challengeId, 80)
+  if (!code) {
+    return {
+      required: true,
+      ok: false,
+      error: 'Enter your 6-digit Authenticator code, Email OTP, or a 2FA backup code.',
+    }
+  }
+
+  // 1. Check TOTP (Google Authenticator)
+  if (row.totp_enabled && row.totp_secret && verifyTotpCode(code, row.totp_secret)) {
+    return { required: true, ok: true, method: 'totp' }
+  }
+
+  // 2. Check Email OTP challenge
+  if (row.email_otp_enabled && challengeId && /^\d{6}$/.test(code)) {
+    const challenge = await database.get(
+      'SELECT * FROM otp_challenges WHERE id = ? AND email = ? AND consumed = 0 AND expires_at > ?',
+      challengeId,
+      user.email,
+      Date.now(),
+    )
+    if (challenge && timingSafeEqual(Buffer.from(otpHash(code)), Buffer.from(challenge.code_hash))) {
+      await database.run('UPDATE otp_challenges SET consumed = 1 WHERE id = ?', challengeId)
+      return { required: true, ok: true, method: 'email_otp' }
+    }
+  }
+
+  // 3. Check 10 one-time backup codes
+  let storedHashes = []
+  try {
+    storedHashes = JSON.parse(row.backup_codes_json || '[]')
+  } catch {
+    storedHashes = []
+  }
+  const candidateHash = hashBackupCode(code)
+  const matchIdx = storedHashes.findIndex((h) => h === candidateHash)
+  if (matchIdx >= 0) {
+    storedHashes.splice(matchIdx, 1)
+    await database.run(
+      'UPDATE user_2fa SET backup_codes_json = ?, updated_at = ? WHERE user_id = ?',
+      JSON.stringify(storedHashes),
+      Date.now(),
+      user.id,
+    )
+    return { required: true, ok: true, method: 'backup_code', remainingBackupCodes: storedHashes.length }
+  }
+
+  return { required: true, ok: false, error: 'Invalid 2FA code or backup code.' }
+}
+
+async function handleTwoFactorStatus(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const row = await database.get('SELECT * FROM user_2fa WHERE user_id = ?', user.id)
+  let remainingBackupCodes = 0
+  try {
+    remainingBackupCodes = row?.backup_codes_json ? JSON.parse(row.backup_codes_json).length : 0
+  } catch {}
+  return json(response, 200, {
+    ok: true,
+    enabled: Boolean(row && (row.totp_enabled || row.email_otp_enabled)),
+    totpEnabled: Boolean(row?.totp_enabled),
+    emailOtpEnabled: Boolean(row?.email_otp_enabled),
+    remainingBackupCodes,
+  })
+}
+
+async function handleTwoFactorSetup(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const secret = generateTotpSecret()
+  const backupCodes = generateBackupCodes(10)
+  const issuer = encodeURIComponent('FinGrow')
+  const label = encodeURIComponent(`FinGrow:${user.email}`)
+  const otpauthUri = `otpauth://totp/${label}?secret=${secret}&issuer=${issuer}&algorithm=SHA1&digits=6&period=30`
+  return json(response, 200, {
+    ok: true,
+    secret,
+    otpauthUri,
+    backupCodes,
+  })
+}
+
+async function handleTwoFactorEnable(request, response, body, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const secret = cleanText(body?.secret, 128)
+  const totpCode = cleanText(body?.totpCode, 16)
+  const enableEmailOtp = body?.emailOtpEnabled !== false
+  const rawBackupCodes = Array.isArray(body?.backupCodes) ? body.backupCodes : []
+  if (rawBackupCodes.length < 10) {
+    return json(response, 400, { ok: false, error: 'All 10 backup codes are required to enable 2FA.' })
+  }
+  let totpEnabled = 0
+  if (secret && totpCode) {
+    if (!verifyTotpCode(totpCode, secret)) {
+      return json(response, 400, { ok: false, error: 'The 6-digit Authenticator code is invalid.' })
+    }
+    totpEnabled = 1
+  } else if (!enableEmailOtp) {
+    return json(response, 400, { ok: false, error: 'Verify your Authenticator app code or enable Email OTP.' })
+  }
+
+  const hashes = rawBackupCodes.slice(0, 10).map((c) => hashBackupCode(c))
+  const now = Date.now()
+  await database.run(
+    `INSERT INTO user_2fa (user_id, totp_secret, totp_enabled, email_otp_enabled, backup_codes_json, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       totp_secret = excluded.totp_secret,
+       totp_enabled = excluded.totp_enabled,
+       email_otp_enabled = excluded.email_otp_enabled,
+       backup_codes_json = excluded.backup_codes_json,
+       updated_at = excluded.updated_at`,
+    user.id,
+    totpEnabled ? secret : null,
+    totpEnabled,
+    enableEmailOtp ? 1 : 0,
+    JSON.stringify(hashes),
+    now,
+  )
+  return json(response, 200, {
+    ok: true,
+    enabled: true,
+    totpEnabled: Boolean(totpEnabled),
+    emailOtpEnabled: Boolean(enableEmailOtp),
+    remainingBackupCodes: hashes.length,
+  })
+}
+
+async function handleTwoFactorSendEmailOtp(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+  const challengeId = randomUUID()
+  const now = Date.now()
+  await database.run(
+    `INSERT INTO otp_challenges (id, email, full_name, purpose, code_hash, expires_at, created_at)
+     VALUES (?, ?, ?, 'account', ?, ?, ?)`,
+    challengeId,
+    user.email,
+    user.full_name,
+    otpHash(code),
+    now + OTP_TTL_MS,
+    now,
+  )
+  try {
+    await sendOtp(user.email, code)
+  } catch (err) {
+    return json(response, 503, { ok: false, error: err?.message || 'Unable to send verification email right now.' })
+  }
+  return json(response, 200, { ok: true, challengeId })
+}
+
+async function handleTwoFactorDisable(request, response, body, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const check = await verifyUserTwoFactor(user, body, database)
+  if (!check.ok) return json(response, 403, { ok: false, error: check.error })
+  await database.run(
+    'UPDATE user_2fa SET totp_enabled = 0, email_otp_enabled = 0, totp_secret = NULL, backup_codes_json = ?, updated_at = ? WHERE user_id = ?',
+    '[]',
+    Date.now(),
+    user.id,
+  )
+  return json(response, 200, { ok: true, enabled: false })
+}
+
+async function handleTwoFactorRegenerateBackupCodes(request, response, body, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const check = await verifyUserTwoFactor(user, body, database)
+  if (!check.ok) return json(response, 403, { ok: false, error: check.error })
+  const backupCodes = generateBackupCodes(10)
+  const hashes = backupCodes.map((c) => hashBackupCode(c))
+  await database.run(
+    'UPDATE user_2fa SET backup_codes_json = ?, updated_at = ? WHERE user_id = ?',
+    JSON.stringify(hashes),
+    Date.now(),
+    user.id,
+  )
+  return json(response, 200, { ok: true, backupCodes, remainingBackupCodes: 10 })
+}
+
+async function handleChangePassword(request, response, body, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const currentPassword = typeof body?.currentPassword === 'string' ? body.currentPassword : ''
+  const newPassword = typeof body?.newPassword === 'string' ? body.newPassword : ''
+  if (!currentPassword || newPassword.length < 8) {
+    return json(response, 400, { ok: false, error: 'Enter your current password and a new password (8+ characters).' })
+  }
+  const dbUser = await database.get('SELECT id, email, full_name, password_hash FROM users WHERE id = ?', user.id)
+  if (!dbUser?.password_hash || !(await verifyPassword(currentPassword, dbUser.password_hash))) {
+    return json(response, 401, { ok: false, error: 'Current password is incorrect.' })
+  }
+  const twoFaCheck = await verifyUserTwoFactor(dbUser, body, database)
+  if (!twoFaCheck.ok) {
+    return json(response, 403, { ok: false, twoFactorRequired: true, error: twoFaCheck.error })
+  }
+  const nextHash = await hashPassword(newPassword)
+  await database.run('UPDATE users SET password_hash = ? WHERE id = ?', nextHash, user.id)
+  return json(response, 200, { ok: true })
+}
+
 async function handlePasswordLogin(request, response, body, database) {
   const ip = getClientIp(request)
   const ipLimit = await checkRateLimit(`login-ip:${ip}`, 20, 15 * 60 * 1000, database)
@@ -1932,6 +2232,27 @@ async function route(request, response, database) {
   }
   if (request.method === 'POST' && pathname === '/v1/auth/login') {
     return handlePasswordLogin(request, response, await readJson(request), database)
+  }
+  if (request.method === 'GET' && pathname === '/v1/auth/2fa/status') {
+    return handleTwoFactorStatus(request, response, database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/2fa/setup') {
+    return handleTwoFactorSetup(request, response, database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/2fa/enable') {
+    return handleTwoFactorEnable(request, response, await readJson(request), database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/2fa/disable') {
+    return handleTwoFactorDisable(request, response, await readJson(request), database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/2fa/send-email-otp') {
+    return handleTwoFactorSendEmailOtp(request, response, database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/2fa/regenerate-backup-codes') {
+    return handleTwoFactorRegenerateBackupCodes(request, response, await readJson(request), database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/password/change') {
+    return handleChangePassword(request, response, await readJson(request), database)
   }
   if (request.method === 'POST' && pathname === '/v1/auth/consent') {
     return handleConsent(request, response, await readJson(request), database)

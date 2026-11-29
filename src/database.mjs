@@ -71,6 +71,14 @@ const schemaStatements = [
     created_at INTEGER NOT NULL
   ) STRICT`,
   'CREATE INDEX IF NOT EXISTS profile_docs_user_profile_idx ON profile_documents(user_id, profile_id, created_at)',
+  `CREATE TABLE IF NOT EXISTS user_2fa (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    totp_secret TEXT,
+    totp_enabled INTEGER NOT NULL DEFAULT 0,
+    email_otp_enabled INTEGER NOT NULL DEFAULT 0,
+    backup_codes_json TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL
+  ) STRICT`,
 ]
 
 class LocalSqliteStore {
