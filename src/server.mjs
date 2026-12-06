@@ -1323,17 +1323,22 @@ async function callGeminiJson(prompt, inlineData = null) {
         contents: [{ parts }],
         generationConfig: { responseMimeType: 'application/json', temperature: 0.2 },
       }),
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(25000),
     },
   )
   if (!res.ok) return null
   const data = await res.json()
-  const text = data?.candidates?.[0]?.content?.parts?.[0]?.text
-  if (!text) return null
+  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text
+  if (!rawText) return null
   try {
-    return JSON.parse(text)
+    return JSON.parse(rawText)
   } catch {
-    return null
+    const cleaned = String(rawText).replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()
+    try {
+      return JSON.parse(cleaned)
+    } catch {
+      return null
+    }
   }
 }
 
@@ -1343,8 +1348,10 @@ async function handleDocumentScan(request, response, body, database) {
   const limit = await checkRateLimit(`scan:${user.id}`, 20, 60 * 60 * 1000, database)
   if (!limit.ok) return json(response, 429, { error: `Too many document scans. Wait ${limit.resetInSeconds}s.` })
 
-  const mimeType = cleanText(body.mimeType, 64).toLowerCase()
+  let mimeType = cleanText(body.mimeType, 64).toLowerCase()
+  if (mimeType === 'image/jpg') mimeType = 'image/jpeg'
   const base64Content = typeof body.base64Content === 'string' ? body.base64Content.trim() : ''
+  const ocrText = cleanText(body.ocrText, 6000)
   const maxBytes = onVercel ? 3 * 1024 * 1024 : 10 * 1024 * 1024
   if (!ALLOWED_SCAN_MIME_TYPES.has(mimeType) || !base64Content) {
     return json(response, 400, { error: 'Provide a valid PDF, PNG, JPG, or WebP document.' })
@@ -1361,11 +1368,20 @@ async function handleDocumentScan(request, response, body, database) {
   }
 
   let extracted = null
+  let modelUsed = 'none'
   if (body.extractReceipt === true && mimeType.startsWith('image/')) {
-    extracted = await callGeminiJson(
-      'Extract receipt transaction fields as JSON: {"merchant": string|null, "amountMinor": number|null, "currency": "INR"|string, "occurredAt": string|null, "category": string|null}. Amount in minor units (paise/cents). Return null fields if unreadable.',
-      { mime_type: mimeType, data: base64Content },
-    )
+    const prompt = `Extract receipt transaction fields as JSON: {"merchant": string|null, "amountMinor": number|null, "currency": "INR"|string, "occurredAt": string|null, "category": "Food & Dining"|"Groceries"|"Shopping"|"Fuel"|"Medical"|"Other"}. Amount MUST be in integer minor units (paise/cents, multiply rupees by 100).${ocrText ? `\n\nOn-device OCR text:\n${ocrText}` : ''}`
+    const ollamaParsed = await callOllamaJson(prompt, [base64Content], onVercel ? 45000 : 90000)
+    if (ollamaParsed && typeof ollamaParsed === 'object') {
+      extracted = ollamaParsed
+      modelUsed = 'FinGrowVL'
+    } else {
+      const geminiParsed = await callGeminiJson(prompt, { mime_type: mimeType, data: base64Content })
+      if (geminiParsed && typeof geminiParsed === 'object') {
+        extracted = geminiParsed
+        modelUsed = 'gemini'
+      }
+    }
   }
 
   const sha256 = createHash('sha256').update(buffer).digest('hex')
@@ -1376,6 +1392,7 @@ async function handleDocumentScan(request, response, body, database) {
     mimeType,
     sizeBytes: buffer.length,
     scannedAt: new Date().toISOString(),
+    modelUsed,
     extracted,
   })
 }
@@ -1911,6 +1928,13 @@ async function handleProfileDocuments(request, response, profileId, database) {
   const resolvedProfileId = await resolveProfileForUser(database, user.id, profileId)
   if (!resolvedProfileId) return json(response, 404, { error: 'Profile not found.' })
 
+  const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000
+  await database.run(
+    'DELETE FROM profile_documents WHERE user_id = ? AND created_at < ?',
+    user.id,
+    Date.now() - thirtyDaysMs,
+  )
+
   if (request.method === 'GET') {
     const rows = await database.all(
       'SELECT id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, created_at FROM profile_documents WHERE user_id = ? AND profile_id = ? ORDER BY created_at DESC LIMIT 100',
@@ -1919,6 +1943,7 @@ async function handleProfileDocuments(request, response, profileId, database) {
     )
     return json(response, 200, {
       ok: true,
+      retentionDays: 30,
       documents: rows.map((row) => ({
         id: row.id,
         profileId: row.profile_id,
@@ -1930,6 +1955,7 @@ async function handleProfileDocuments(request, response, profileId, database) {
         sha256: row.sha256,
         extractedSummary: row.extracted_summary || '',
         createdAt: new Date(Number(row.created_at)).toISOString(),
+        expiresAt: new Date(Number(row.created_at) + thirtyDaysMs).toISOString(),
       })),
     })
   }
@@ -2307,13 +2333,46 @@ async function route(request, response, database) {
     return handleImportInvestmentReport(request, response, await readJson(request), database)
   }
 
-  const profileDocsDeleteRoute = /^\/v1\/profiles\/([A-Za-z0-9_-]{1,80})\/documents\/([A-Za-z0-9_-]{1,80})$/.exec(pathname)
-  if (profileDocsDeleteRoute && request.method === 'DELETE') {
+  const profileDocsItemRoute = /^\/v1\/profiles\/([A-Za-z0-9_-]{1,80})\/documents\/([A-Za-z0-9_-]{1,80})$/.exec(pathname)
+  if (profileDocsItemRoute && request.method === 'GET') {
+    const user = await authUser(request, database)
+    if (!user) return json(response, 401, { error: 'Sign in to download profile documents.' })
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000
+    await database.run(
+      'DELETE FROM profile_documents WHERE user_id = ? AND created_at < ?',
+      user.id,
+      Date.now() - thirtyDaysMs,
+    )
+    const row = await database.get(
+      'SELECT id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, content_base64, created_at FROM profile_documents WHERE id = ? AND user_id = ?',
+      profileDocsItemRoute[2],
+      user.id,
+    )
+    if (!row) return json(response, 404, { error: 'Document not found or expired.' })
+    return json(response, 200, {
+      ok: true,
+      document: {
+        id: row.id,
+        profileId: row.profile_id,
+        title: row.title,
+        category: row.category,
+        fileName: row.file_name,
+        mimeType: row.mime_type,
+        fileSize: Number(row.file_size),
+        sha256: row.sha256,
+        extractedSummary: row.extracted_summary || '',
+        contentBase64: row.content_base64 || '',
+        createdAt: new Date(Number(row.created_at)).toISOString(),
+        expiresAt: new Date(Number(row.created_at) + thirtyDaysMs).toISOString(),
+      },
+    })
+  }
+  if (profileDocsItemRoute && request.method === 'DELETE') {
     const user = await authUser(request, database)
     if (!user) return json(response, 401, { error: 'Sign in to delete profile documents.' })
     await database.run(
       'DELETE FROM profile_documents WHERE id = ? AND user_id = ?',
-      profileDocsDeleteRoute[2],
+      profileDocsItemRoute[2],
       user.id,
     )
     return json(response, 200, { ok: true })
