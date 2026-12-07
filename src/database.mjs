@@ -79,6 +79,13 @@ const schemaStatements = [
     backup_codes_json TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL
   ) STRICT`,
+  `CREATE TABLE IF NOT EXISTS profile_biometrics (
+    profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    device_id TEXT,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  ) STRICT`,
 ]
 
 class LocalSqliteStore {
@@ -96,6 +103,12 @@ class LocalSqliteStore {
       'ALTER TABLE users ADD COLUMN consented_at INTEGER',
       'ALTER TABLE users ADD COLUMN consent_version TEXT',
       'ALTER TABLE users ADD COLUMN consents_json TEXT',
+      'ALTER TABLE users ADD COLUMN recovery_wrapped_key TEXT',
+      'ALTER TABLE otp_challenges ADD COLUMN recovery_flag INTEGER NOT NULL DEFAULT 0',
+      'ALTER TABLE access_tokens ADD COLUMN device_id TEXT',
+      'ALTER TABLE access_tokens ADD COLUMN device_name TEXT',
+      'ALTER TABLE access_tokens ADD COLUMN platform TEXT',
+      'ALTER TABLE profile_documents ADD COLUMN encrypted_envelope_json TEXT',
     ]
     for (const sql of migrations) {
       try { this.database.exec(sql) } catch {}
@@ -156,6 +169,12 @@ class RemoteTursoStore {
           'ALTER TABLE users ADD COLUMN consented_at INTEGER',
           'ALTER TABLE users ADD COLUMN consent_version TEXT',
           'ALTER TABLE users ADD COLUMN consents_json TEXT',
+          'ALTER TABLE users ADD COLUMN recovery_wrapped_key TEXT',
+          'ALTER TABLE otp_challenges ADD COLUMN recovery_flag INTEGER NOT NULL DEFAULT 0',
+          'ALTER TABLE access_tokens ADD COLUMN device_id TEXT',
+          'ALTER TABLE access_tokens ADD COLUMN device_name TEXT',
+          'ALTER TABLE access_tokens ADD COLUMN platform TEXT',
+          'ALTER TABLE profile_documents ADD COLUMN encrypted_envelope_json TEXT',
         ]
         for (const sql of migrations) {
           try { await this.client.execute(sql) } catch {}

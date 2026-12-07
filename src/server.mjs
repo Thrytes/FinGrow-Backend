@@ -222,7 +222,7 @@ function cleanText(value, maxLength) {
   return typeof value === 'string' ? value.trim().slice(0, maxLength) : ''
 }
 
-function challengeHash(id, code) {
+export function challengeHash(id, code) {
   return createHmac('sha256', getOtpSecret()).update(`${id}:${code}`).digest('hex')
 }
 
@@ -284,7 +284,7 @@ async function authUser(request, database) {
   const match = /^Bearer ([A-Za-z0-9_-]{32,128})$/.exec(request.headers.authorization || '')
   if (!match) return null
   const digest = tokenHash(match[1])
-  const session = await database.get(`SELECT users.id, users.email, users.full_name, users.consented_at, users.consents_json
+  const session = await database.get(`SELECT users.id, users.email, users.full_name, users.consented_at, users.consents_json, access_tokens.id AS token_id
       FROM access_tokens JOIN users ON users.id = access_tokens.user_id
       WHERE access_tokens.token_hash = ? AND access_tokens.expires_at > ?`, digest, Date.now())
   if (!session) return null
@@ -305,12 +305,15 @@ async function getProfiles(userId, database) {
     }))
 }
 
-async function issueToken(userId, database) {
+async function issueToken(userId, database, deviceMeta = {}) {
   const token = randomBytes(32).toString('base64url')
   const now = Date.now()
+  const deviceId = cleanText(deviceMeta.deviceId, 80) || null
+  const deviceName = cleanText(deviceMeta.deviceName, 80) || 'FinGrow Client'
+  const platform = cleanText(deviceMeta.platform, 32) || 'unknown'
   await database.run(
-    'INSERT INTO access_tokens (id, user_id, token_hash, expires_at, created_at, last_used_at) VALUES (?, ?, ?, ?, ?, ?)',
-    randomUUID(), userId, tokenHash(token), now + TOKEN_TTL_MS, now, now,
+    'INSERT INTO access_tokens (id, user_id, token_hash, expires_at, created_at, last_used_at, device_id, device_name, platform) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    randomUUID(), userId, tokenHash(token), now + TOKEN_TTL_MS, now, now, deviceId, deviceName, platform,
   )
   return token
 }
@@ -353,12 +356,14 @@ async function handleOtpRequest(request, response, database) {
     return json(response, 429, { error: 'Too many verification requests for this email address. Wait 15 minutes.' }, { 'Retry-After': String(emailLimit.resetInSeconds) })
   }
   const fullName = cleanText(body.fullName, 100)
-  const purpose = body.purpose === 'profile' ? 'profile' : 'account'
+  const rawPurpose = body.purpose === 'profile' ? 'profile' : body.purpose === 'recovery' ? 'recovery' : 'account'
+  const purpose = rawPurpose === 'profile' ? 'profile' : 'account'
+  const recoveryFlag = rawPurpose === 'recovery' ? 1 : 0
   const profileName = cleanText(body.profileName, 60)
   const profileKind = cleanText(body.profileKind, 20)
   const currency = cleanText(body.currency, 3).toUpperCase()
   if (!EMAIL_PATTERN.test(email)) return json(response, 400, { error: 'Enter a valid email address.' })
-  if (purpose === 'account' && fullName.length < 2) return json(response, 400, { error: 'Enter your full name.' })
+  if (rawPurpose === 'account' && fullName.length < 2) return json(response, 400, { error: 'Enter your full name.' })
   if (purpose === 'profile' && (profileName.length < 2 || !['personal', 'household', 'business'].includes(profileKind))) {
     return json(response, 400, { error: 'Enter a profile name and type.' })
   }
@@ -367,10 +372,15 @@ async function handleOtpRequest(request, response, database) {
   if (purpose === 'profile' && requestingUser.email.toLowerCase() !== email) {
     return json(response, 403, { error: 'Verify the email address already linked to this account.' })
   }
-  if (purpose === 'account') {
+  if (rawPurpose === 'account') {
     const existingAccount = await database.get('SELECT id FROM users WHERE email = ?', email)
     if (existingAccount) {
       return json(response, 409, { error: 'That email is already registered. Sign in instead.' })
+    }
+  } else if (rawPurpose === 'recovery') {
+    const existingAccount = await database.get('SELECT id FROM users WHERE email = ?', email)
+    if (!existingAccount) {
+      return json(response, 404, { error: 'No FinGrow account was found for that email address.' })
     }
   }
   const recent = await database.get(
@@ -384,9 +394,9 @@ async function handleOtpRequest(request, response, database) {
   const now = Date.now()
   await database.run('DELETE FROM otp_challenges WHERE created_at < ?', now - 24 * 60 * 60 * 1000)
   await database.run(`INSERT INTO otp_challenges
-      (id, email, full_name, purpose, profile_name, profile_kind, currency, code_hash, expires_at, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  id, email, fullName || 'FinGrow user', purpose, profileName || null, profileKind || null, currency || 'INR', challengeHash(id, code), now + OTP_TTL_MS, now)
+      (id, email, full_name, purpose, profile_name, profile_kind, currency, code_hash, expires_at, created_at, recovery_flag)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  id, email, fullName || 'FinGrow user', purpose, profileName || null, profileKind || null, currency || 'INR', challengeHash(id, code), now + OTP_TTL_MS, now, recoveryFlag)
   try {
     await sendOtp(email, code)
   } catch (error) {
@@ -465,15 +475,25 @@ async function handleOtpVerify(request, response, body, database) {
         if (!precomputedPasswordHash) {
           return { status: 409, body: { error: 'That email is already registered. Sign in or verify with a new password to recover it.' } }
         }
+        const twoFaCheck = await verifyUserTwoFactor(user, body, transaction)
+        if (!twoFaCheck.ok) {
+          return { status: 403, body: { ok: false, twoFactorRequired: true, error: twoFaCheck.error } }
+        }
+        const nextWrappedKey = cleanText(body.recoveryWrappedKey, 2000) || null
         await transaction.run(
-          'UPDATE users SET password_hash = ?, full_name = ? WHERE id = ?',
+          'UPDATE users SET password_hash = ?, full_name = ?, recovery_wrapped_key = COALESCE(?, recovery_wrapped_key) WHERE id = ?',
           precomputedPasswordHash,
           fullName || user.full_name,
+          nextWrappedKey,
           user.id,
         )
       }
       const profiles = await getProfiles(user.id, transaction)
-      const token = await issueToken(user.id, transaction)
+      const token = await issueToken(user.id, transaction, {
+        deviceId: body.deviceId,
+        deviceName: body.deviceName,
+        platform: body.platform,
+      })
       return {
         status: 200,
         body: {
@@ -571,7 +591,7 @@ function generateTotpSecret() {
   return base32Encode(randomBytes(20))
 }
 
-function generateTotpCode(secret, timeMs = Date.now(), step = 30) {
+export function generateTotpCode(secret, timeMs = Date.now(), step = 30) {
   const key = base32Decode(secret)
   const counter = Math.floor(timeMs / 1000 / step)
   const counterBuf = Buffer.alloc(8)
@@ -645,7 +665,7 @@ async function verifyUserTwoFactor(user, body, database) {
       user.email,
       Date.now(),
     )
-    if (challenge && timingSafeEqual(Buffer.from(otpHash(code)), Buffer.from(challenge.code_hash))) {
+    if (challenge && safeEqualHex(challenge.code_hash, challengeHash(challengeId, code))) {
       await database.run('UPDATE otp_challenges SET consumed = 1 WHERE id = ?', challengeId)
       return { required: true, ok: true, method: 'email_otp' }
     }
@@ -757,6 +777,10 @@ async function handleTwoFactorEnable(request, response, body, database) {
 async function handleTwoFactorSendEmailOtp(request, response, database) {
   const user = await authUser(request, database)
   if (!user) return json(response, 401, { ok: false, error: 'Sign in first.' })
+  const limit = await checkRateLimit(`2fa-email:${user.id}`, 5, 15 * 60 * 1000, database)
+  if (!limit.ok) {
+    return json(response, 429, { ok: false, error: `Too many 2FA email requests. Wait ${limit.resetInSeconds}s.` })
+  }
   const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
   const challengeId = randomUUID()
   const now = Date.now()
@@ -766,7 +790,7 @@ async function handleTwoFactorSendEmailOtp(request, response, database) {
     challengeId,
     user.email,
     user.full_name,
-    otpHash(code),
+    challengeHash(challengeId, code),
     now + OTP_TTL_MS,
     now,
   )
@@ -844,12 +868,45 @@ async function handlePasswordLogin(request, response, body, database) {
   if (!emailLimit.ok) {
     return json(response, 429, { error: 'Too many failed login attempts for this account. Wait 15 minutes.' }, { 'Retry-After': String(emailLimit.resetInSeconds) })
   }
-  const user = await database.get('SELECT id, email, full_name, password_hash, consented_at FROM users WHERE email = ?', email)
+  const user = await database.get('SELECT id, email, full_name, password_hash, consented_at, recovery_wrapped_key FROM users WHERE email = ?', email)
   if (!user || !user.password_hash || !(await verifyPassword(password, user.password_hash))) {
     return json(response, 401, { error: 'Incorrect email or password.' })
   }
+  const twoFaRow = await database.get('SELECT totp_enabled, email_otp_enabled FROM user_2fa WHERE user_id = ?', user.id)
+  const twoFaCheck = await verifyUserTwoFactor(user, body, database)
+  if (!twoFaCheck.ok) {
+    let twoFactorChallengeId = null
+    if (body.requestEmailOtp === true && twoFaRow?.email_otp_enabled) {
+      const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+      twoFactorChallengeId = randomUUID()
+      const now = Date.now()
+      await database.run(
+        `INSERT INTO otp_challenges (id, email, full_name, purpose, code_hash, expires_at, created_at)
+         VALUES (?, ?, ?, 'account', ?, ?, ?)`,
+        twoFactorChallengeId,
+        user.email,
+        user.full_name,
+        challengeHash(twoFactorChallengeId, code),
+        now + OTP_TTL_MS,
+        now,
+      )
+      await sendOtp(user.email, code).catch(() => {})
+    }
+    return json(response, 403, {
+      ok: false,
+      twoFactorRequired: true,
+      totpEnabled: Boolean(twoFaRow?.totp_enabled),
+      emailOtpEnabled: Boolean(twoFaRow?.email_otp_enabled),
+      ...(twoFactorChallengeId ? { twoFactorChallengeId } : {}),
+      error: twoFaCheck.error,
+    })
+  }
   const profiles = await getProfiles(user.id, database)
-  const token = await issueToken(user.id, database)
+  const token = await issueToken(user.id, database, {
+    deviceId: body.deviceId,
+    deviceName: body.deviceName,
+    platform: body.platform,
+  })
   return json(response, 200, {
     accessToken: token,
     tokenExpiresInSeconds: TOKEN_TTL_MS / 1000,
@@ -858,6 +915,7 @@ async function handlePasswordLogin(request, response, body, database) {
       email: user.email,
       fullName: user.full_name,
       consented: Boolean(user.consented_at),
+      hasRecoveryKey: Boolean(user.recovery_wrapped_key),
     },
     profiles,
     activeProfileId: profiles[0]?.id,
@@ -869,6 +927,9 @@ async function handleAccountDeletion(request, response, database) {
   if (!user) return json(response, 401, { error: 'Sign in to delete your account.' })
 
   await database.transaction(async (tx) => {
+    await tx.run('DELETE FROM profile_documents WHERE user_id = ?', user.id)
+    await tx.run('DELETE FROM profile_biometrics WHERE user_id = ?', user.id)
+    await tx.run('DELETE FROM user_2fa WHERE user_id = ?', user.id)
     await tx.run('DELETE FROM encrypted_snapshots WHERE profile_id IN (SELECT id FROM profiles WHERE user_id = ?)', user.id)
     await tx.run('DELETE FROM profiles WHERE user_id = ?', user.id)
     await tx.run('DELETE FROM access_tokens WHERE user_id = ?', user.id)
@@ -1369,13 +1430,14 @@ async function handleDocumentScan(request, response, body, database) {
 
   let extracted = null
   let modelUsed = 'none'
+  const aiConsent = hasAIProcessingConsent(user)
   if (body.extractReceipt === true && mimeType.startsWith('image/')) {
     const prompt = `Extract receipt transaction fields as JSON: {"merchant": string|null, "amountMinor": number|null, "currency": "INR"|string, "occurredAt": string|null, "category": "Food & Dining"|"Groceries"|"Shopping"|"Fuel"|"Medical"|"Other"}. Amount MUST be in integer minor units (paise/cents, multiply rupees by 100).${ocrText ? `\n\nOn-device OCR text:\n${ocrText}` : ''}`
     const ollamaParsed = await callOllamaJson(prompt, [base64Content], onVercel ? 45000 : 90000)
     if (ollamaParsed && typeof ollamaParsed === 'object') {
       extracted = ollamaParsed
       modelUsed = 'FinGrowVL'
-    } else {
+    } else if (aiConsent) {
       const geminiParsed = await callGeminiJson(prompt, { mime_type: mimeType, data: base64Content })
       if (geminiParsed && typeof geminiParsed === 'object') {
         extracted = geminiParsed
@@ -1393,6 +1455,7 @@ async function handleDocumentScan(request, response, body, database) {
     sizeBytes: buffer.length,
     scannedAt: new Date().toISOString(),
     modelUsed,
+    aiConsentRequired: body.extractReceipt === true && !aiConsent && modelUsed === 'none',
     extracted,
   })
 }
@@ -1440,6 +1503,9 @@ function buildDeterministicInsights(metrics) {
 
 async function handleAiInsights(request, response, body, database) {
   const user = await authUser(request, database).catch(() => null)
+  const actorKey = user ? user.id : getClientIp(request)
+  const limit = await checkRateLimit(`ai-insights:${actorKey}`, 30, 60 * 60 * 1000, database)
+  if (!limit.ok) return json(response, 429, { error: `Too many AI insight requests. Wait ${limit.resetInSeconds}s.` })
 
   const metrics = {
     currency: cleanText(body.currency, 8) || 'INR',
@@ -1476,72 +1542,6 @@ async function handleAiInsights(request, response, body, database) {
     generatedAt: new Date().toISOString(),
     insights,
   })
-}
-
-function guessSmsCategory(text) {
-  const lower = text.toLowerCase()
-  if (lower.includes('swiggy') || lower.includes('zomato') || lower.includes('cafe') || lower.includes('restaurant')) return 'Food'
-  if (lower.includes('uber') || lower.includes('ola') || lower.includes('metro') || lower.includes('fuel') || lower.includes('petrol')) return 'Transport'
-  if (lower.includes('amazon') || lower.includes('flipkart') || lower.includes('mart') || lower.includes('store')) return 'Shopping'
-  if (lower.includes('electricity') || lower.includes('bill') || lower.includes('recharge') || lower.includes('broadband')) return 'Bills'
-  if (lower.includes('salary') || lower.includes('payroll')) return 'Salary'
-  if (lower.includes('upi') || lower.includes('imps') || lower.includes('neft')) return 'Transfer'
-  return 'General'
-}
-
-function parseSingleTransactionSms(entry, cutoffMs) {
-  const body = cleanText(entry?.body, 600)
-  const sender = cleanText(entry?.sender, 64)
-  if (!body || body.length < 12) return null
-  const receivedMs = entry?.receivedAt ? new Date(entry.receivedAt).getTime() : Date.now()
-  if (!Number.isFinite(receivedMs) || receivedMs < cutoffMs) return null
-
-  const lower = body.toLowerCase()
-  const isDebit = /\b(debited|spent|paid|withdrawn|purchase|sent)\b/.test(lower)
-  const isCredit = /\b(credited|received|deposited|refund)\b/.test(lower)
-  if (!isDebit && !isCredit) return null
-
-  const amountMatch = /(?:rs\.?|inr|₹)\s*([0-9][0-9,]{0,12}(?:\.[0-9]{1,2})?)/i.exec(body)
-  if (!amountMatch) return null
-  const amountValue = Number(amountMatch[1].replaceAll(',', ''))
-  if (!Number.isFinite(amountValue) || amountValue <= 0) return null
-
-  const amountMinor = Math.round(amountValue * 100)
-  const acctMatch = /(?:a\/c|acct|account|card)\s*(?:no\.?\s*)?[xX*]*([0-9]{4})/i.exec(body)
-  const occurredAt = new Date(receivedMs).toISOString()
-  const referenceId = createHash('sha256')
-    .update(`${sender}:${occurredAt}:${amountMinor}:${body.slice(0, 60)}`)
-    .digest('hex')
-    .slice(0, 16)
-
-  return {
-    referenceId,
-    type: isDebit && !isCredit ? 'expense' : 'income',
-    amountMinor,
-    currency: 'INR',
-    accountHint: acctMatch ? acctMatch[1] : null,
-    sender: sender || 'Bank SMS',
-    category: guessSmsCategory(body),
-    occurredAt,
-  }
-}
-
-async function handleMobileSmsParse(request, response, body, database) {
-  const user = await authUser(request, database)
-  if (!user) return json(response, 401, { error: 'Sign in to parse transactional SMS.' })
-  const limit = await checkRateLimit(`sms:${user.id}`, 30, 60 * 60 * 1000, database)
-  if (!limit.ok) return json(response, 429, { error: `Too many SMS parse requests. Wait ${limit.resetInSeconds}s.` })
-
-  const messages = Array.isArray(body.messages) ? body.messages.slice(0, 200) : []
-  const cutoffMs = Date.now() - 7 * 24 * 60 * 60 * 1000
-  const parsed = []
-  let skippedCount = 0
-  for (const entry of messages) {
-    const item = parseSingleTransactionSms(entry, cutoffMs)
-    if (item) parsed.push(item)
-    else skippedCount += 1
-  }
-  return json(response, 200, { ok: true, parsed, skippedCount })
 }
 
 const MARKET_CACHE_TTL_MS = 5 * 60 * 1000
@@ -1917,9 +1917,7 @@ function extractDocumentTextForAi(mimeType, base64Content) {
 
 async function resolveProfileForUser(database, userId, profileId) {
   const exact = await database.get('SELECT id FROM profiles WHERE id = ? AND user_id = ?', profileId, userId)
-  if (exact) return exact.id
-  const primary = await database.get('SELECT id FROM profiles WHERE user_id = ? ORDER BY created_at ASC LIMIT 1', userId)
-  return primary?.id || null
+  return exact?.id || null
 }
 
 async function handleProfileDocuments(request, response, profileId, database) {
@@ -1985,10 +1983,17 @@ async function handleProfileDocuments(request, response, profileId, database) {
   }
 
   const sha256 = createHash('sha256').update(buffer).digest('hex')
+  const encryptedEnvelopeJson = body.encryptedEnvelope && typeof body.encryptedEnvelope === 'object'
+    ? JSON.stringify(body.encryptedEnvelope)
+    : null
+  const existingDoc = await database.get('SELECT user_id FROM profile_documents WHERE id = ?', docId)
+  if (existingDoc && existingDoc.user_id !== user.id) {
+    return json(response, 403, { error: 'You do not have permission to modify this document.' })
+  }
   const now = Date.now()
   await database.run(
-    `INSERT INTO profile_documents (id, user_id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, content_base64, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO profile_documents (id, user_id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, content_base64, encrypted_envelope_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        title = excluded.title,
        category = excluded.category,
@@ -1997,7 +2002,8 @@ async function handleProfileDocuments(request, response, profileId, database) {
        file_size = excluded.file_size,
        sha256 = excluded.sha256,
        extracted_summary = excluded.extracted_summary,
-       content_base64 = excluded.content_base64`,
+       content_base64 = excluded.content_base64,
+       encrypted_envelope_json = excluded.encrypted_envelope_json`,
     docId,
     user.id,
     resolvedProfileId,
@@ -2008,7 +2014,8 @@ async function handleProfileDocuments(request, response, profileId, database) {
     buffer.length,
     sha256,
     extractedSummary,
-    base64Content,
+    encryptedEnvelopeJson ? '' : base64Content,
+    encryptedEnvelopeJson,
     now,
   )
   return json(response, 200, { ok: true, id: docId, sha256, profileId: resolvedProfileId })
@@ -2016,6 +2023,9 @@ async function handleProfileDocuments(request, response, profileId, database) {
 
 async function handleCardUrlAnalyze(request, response, body, database) {
   const user = await authUser(request, database).catch(() => null)
+  const actorKey = user ? user.id : getClientIp(request)
+  const limit = await checkRateLimit(`card-url:${actorKey}`, 20, 60 * 60 * 1000, database)
+  if (!limit.ok) return json(response, 429, { error: `Too many card URL analyses. Wait ${limit.resetInSeconds}s.` })
   const rawUrl = cleanText(body?.url, 1000)
   if (!rawUrl) {
     return json(response, 400, { ok: false, error: 'Paste a valid card product URL to analyze.' })
@@ -2150,6 +2160,9 @@ Return strict JSON:
 
 async function handleAiChat(request, response, body, database) {
   const user = await authUser(request, database).catch(() => null)
+  const actorKey = user ? user.id : getClientIp(request)
+  const limit = await checkRateLimit(`ai-chat:${actorKey}`, 30, 60 * 60 * 1000, database)
+  if (!limit.ok) return json(response, 429, { error: `Too many AI chat requests. Wait ${limit.resetInSeconds}s.` })
 
   const question = cleanText(body.question, 1000)
   if (!question) return json(response, 400, { error: 'Enter a question for FinGrow AI.' })
@@ -2232,6 +2245,127 @@ async function handleAiChat(request, response, body, database) {
   })
 }
 
+async function handleRecoveryKey(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { error: 'Sign in to manage recovery keys.' })
+  if (request.method === 'GET') {
+    const row = await database.get('SELECT recovery_wrapped_key FROM users WHERE id = ?', user.id)
+    return json(response, 200, {
+      ok: true,
+      hasRecoveryKey: Boolean(row?.recovery_wrapped_key),
+      recoveryWrappedKey: row?.recovery_wrapped_key || null,
+    })
+  }
+  const body = await readJson(request)
+  const wrapped = cleanText(body.recoveryWrappedKey, 2000)
+  if (!wrapped) return json(response, 400, { error: 'Provide a wrapped recovery key.' })
+  await database.run('UPDATE users SET recovery_wrapped_key = ? WHERE id = ?', wrapped, user.id)
+  return json(response, 200, { ok: true })
+}
+
+async function handleSessionsList(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { error: 'Sign in to view sessions.' })
+  const rows = await database.all(
+    'SELECT id, device_id, device_name, platform, created_at, last_used_at, expires_at FROM access_tokens WHERE user_id = ? AND expires_at > ? ORDER BY last_used_at DESC',
+    user.id,
+    Date.now(),
+  )
+  return json(response, 200, {
+    ok: true,
+    sessions: rows.map((row) => ({
+      id: row.id,
+      deviceId: row.device_id || null,
+      deviceName: row.device_name || 'FinGrow Client',
+      platform: row.platform || 'unknown',
+      createdAt: new Date(Number(row.created_at)).toISOString(),
+      lastUsedAt: new Date(Number(row.last_used_at)).toISOString(),
+      expiresAt: new Date(Number(row.expires_at)).toISOString(),
+      current: row.id === user.token_id,
+    })),
+  })
+}
+
+async function handleSessionRevoke(request, response, sessionId, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { error: 'Sign in to revoke sessions.' })
+  const res = await database.run(
+    'DELETE FROM access_tokens WHERE id = ? AND user_id = ?',
+    sessionId,
+    user.id,
+  )
+  if (!res.changes) return json(response, 404, { error: 'Session not found.' })
+  return json(response, 200, { ok: true })
+}
+
+async function handleTokenRefresh(request, response, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { error: 'Session expired. Sign in again.' })
+  const oldRow = await database.get(
+    'SELECT device_id, device_name, platform FROM access_tokens WHERE id = ?',
+    user.token_id,
+  )
+  const newToken = await issueToken(user.id, database, {
+    deviceId: oldRow?.device_id,
+    deviceName: oldRow?.device_name,
+    platform: oldRow?.platform,
+  })
+  await database.run('DELETE FROM access_tokens WHERE id = ?', user.token_id)
+  return json(response, 200, {
+    ok: true,
+    accessToken: newToken,
+    tokenExpiresInSeconds: TOKEN_TTL_MS / 1000,
+  })
+}
+
+async function handleProfileBiometrics(request, response, profileId, database) {
+  const user = await authUser(request, database)
+  if (!user) return json(response, 401, { error: 'Sign in to manage profile biometrics.' })
+  const resolvedProfileId = await resolveProfileForUser(database, user.id, profileId)
+  if (!resolvedProfileId) return json(response, 404, { error: 'Profile not found.' })
+
+  if (request.method === 'GET') {
+    const row = await database.get(
+      'SELECT profile_id, device_id, enabled, updated_at FROM profile_biometrics WHERE profile_id = ? AND user_id = ?',
+      resolvedProfileId,
+      user.id,
+    )
+    return json(response, 200, {
+      ok: true,
+      profileId: resolvedProfileId,
+      enabled: Boolean(row?.enabled),
+      deviceId: row?.device_id || null,
+      updatedAt: row?.updated_at ? new Date(Number(row.updated_at)).toISOString() : null,
+    })
+  }
+
+  const body = await readJson(request)
+  const enabled = Boolean(body.enabled)
+  const deviceId = cleanText(body.deviceId, 80) || null
+  const now = Date.now()
+  await database.run(
+    `INSERT INTO profile_biometrics (profile_id, user_id, device_id, enabled, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(profile_id) DO UPDATE SET
+       device_id = excluded.device_id,
+       enabled = excluded.enabled,
+       updated_at = excluded.updated_at
+     WHERE profile_biometrics.user_id = excluded.user_id`,
+    resolvedProfileId,
+    user.id,
+    deviceId,
+    enabled ? 1 : 0,
+    now,
+  )
+  return json(response, 200, {
+    ok: true,
+    profileId: resolvedProfileId,
+    enabled,
+    deviceId,
+    updatedAt: new Date(now).toISOString(),
+  })
+}
+
 async function route(request, response, database) {
   if (!setCors(request, response)) return json(response, 403, { error: 'This app origin is not allowed.' })
   if (request.method === 'OPTIONS') {
@@ -2248,7 +2382,18 @@ async function route(request, response, database) {
     pathname = '/'
   }
   if (request.method === 'GET' && (pathname === '/health' || pathname === '/')) {
-    return json(response, 200, { ok: true, service: 'fingrow-backend', storage: 'connected', smtpConfigured })
+    let storageStatus = 'connected'
+    try {
+      await database.get('SELECT 1 AS ok')
+    } catch {
+      storageStatus = 'error'
+    }
+    return json(response, storageStatus === 'connected' ? 200 : 503, {
+      ok: storageStatus === 'connected',
+      service: 'fingrow-backend',
+      storage: storageStatus,
+      smtpConfigured,
+    })
   }
   if (request.method === 'POST' && pathname === '/v1/auth/otp/request') {
     return handleOtpRequest(request, response, database)
@@ -2282,6 +2427,19 @@ async function route(request, response, database) {
   }
   if (request.method === 'POST' && pathname === '/v1/auth/consent') {
     return handleConsent(request, response, await readJson(request), database)
+  }
+  if ((request.method === 'GET' || request.method === 'PUT') && pathname === '/v1/auth/recovery-key') {
+    return handleRecoveryKey(request, response, database)
+  }
+  if (request.method === 'GET' && pathname === '/v1/auth/sessions') {
+    return handleSessionsList(request, response, database)
+  }
+  const sessionRevokeRoute = /^\/v1\/auth\/sessions\/([A-Za-z0-9_-]{1,80})$/.exec(pathname)
+  if (sessionRevokeRoute && request.method === 'DELETE') {
+    return handleSessionRevoke(request, response, sessionRevokeRoute[1], database)
+  }
+  if (request.method === 'POST' && pathname === '/v1/auth/refresh') {
+    return handleTokenRefresh(request, response, database)
   }
   if (request.method === 'GET' && pathname === '/v1/auth/me') {
     const user = await authUser(request, database)
@@ -2320,9 +2478,6 @@ async function route(request, response, database) {
   if (request.method === 'POST' && pathname === '/v1/cards/analyze-url') {
     return handleCardUrlAnalyze(request, response, await readJson(request), database)
   }
-  if (request.method === 'POST' && pathname === '/v1/mobile/sms/parse') {
-    return handleMobileSmsParse(request, response, await readJson(request), database)
-  }
   if (request.method === 'GET' && pathname === '/v1/market/search') {
     return handleMarketSearch(request, response, url, database)
   }
@@ -2333,10 +2488,17 @@ async function route(request, response, database) {
     return handleImportInvestmentReport(request, response, await readJson(request), database)
   }
 
+  const profileBiometricsRoute = /^\/v1\/profiles\/([A-Za-z0-9_-]{1,80})\/biometrics$/.exec(pathname)
+  if (profileBiometricsRoute && (request.method === 'GET' || request.method === 'PUT')) {
+    return handleProfileBiometrics(request, response, profileBiometricsRoute[1], database)
+  }
+
   const profileDocsItemRoute = /^\/v1\/profiles\/([A-Za-z0-9_-]{1,80})\/documents\/([A-Za-z0-9_-]{1,80})$/.exec(pathname)
   if (profileDocsItemRoute && request.method === 'GET') {
     const user = await authUser(request, database)
     if (!user) return json(response, 401, { error: 'Sign in to download profile documents.' })
+    const resolvedProfileId = await resolveProfileForUser(database, user.id, profileDocsItemRoute[1])
+    if (!resolvedProfileId) return json(response, 404, { error: 'Profile not found.' })
     const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000
     await database.run(
       'DELETE FROM profile_documents WHERE user_id = ? AND created_at < ?',
@@ -2344,9 +2506,10 @@ async function route(request, response, database) {
       Date.now() - thirtyDaysMs,
     )
     const row = await database.get(
-      'SELECT id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, content_base64, created_at FROM profile_documents WHERE id = ? AND user_id = ?',
+      'SELECT id, profile_id, title, category, file_name, mime_type, file_size, sha256, extracted_summary, content_base64, encrypted_envelope_json, created_at FROM profile_documents WHERE id = ? AND user_id = ? AND profile_id = ?',
       profileDocsItemRoute[2],
       user.id,
+      resolvedProfileId,
     )
     if (!row) return json(response, 404, { error: 'Document not found or expired.' })
     return json(response, 200, {
@@ -2362,6 +2525,7 @@ async function route(request, response, database) {
         sha256: row.sha256,
         extractedSummary: row.extracted_summary || '',
         contentBase64: row.content_base64 || '',
+        encryptedEnvelope: row.encrypted_envelope_json ? JSON.parse(row.encrypted_envelope_json) : null,
         createdAt: new Date(Number(row.created_at)).toISOString(),
         expiresAt: new Date(Number(row.created_at) + thirtyDaysMs).toISOString(),
       },
