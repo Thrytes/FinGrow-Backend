@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "vectors": [
+    {
+      "name": "concurrent_creates_merge_both_records",
+      "baseline": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Checking", "balanceMinor": 10000 }
+          ]
+        }
+      },
+      "local": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Checking", "balanceMinor": 10000 },
+            { "id": "acc-local", "name": "Savings", "balanceMinor": 5000 }
+          ]
+        }
+      },
+      "remote": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Checking", "balanceMinor": 10000 },
+            { "id": "acc-remote", "name": "Brokerage", "balanceMinor": 25000 }
+          ]
+        }
+      },
+      "expected": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Checking", "balanceMinor": 10000 },
+            { "id": "acc-local", "name": "Savings", "balanceMinor": 5000 },
+            { "id": "acc-remote", "name": "Brokerage", "balanceMinor": 25000 }
+          ]
+        }
+      }
+    },
+    {
+      "name": "additive_balance_and_outstanding_deltas",
+      "baseline": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Main", "balanceMinor": 100000 }
+          ],
+          "cards": [
+            { "id": "card-1", "name": "Sapphire", "outstandingMinor": 20000 }
+          ]
+        }
+      },
+      "local": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Main", "balanceMinor": 125000 }
+          ],
+          "cards": [
+            { "id": "card-1", "name": "Sapphire", "outstandingMinor": 25000 }
+          ]
+        }
+      },
+      "remote": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Main", "balanceMinor": 90000 }
+          ],
+          "cards": [
+            { "id": "card-1", "name": "Sapphire", "outstandingMinor": 12000 }
+          ]
+        }
+      },
+      "expected": {
+        "formatVersion": 1,
+        "collections": {
+          "accounts": [
+            { "id": "acc-1", "name": "Main", "balanceMinor": 115000 }
+          ],
+          "cards": [
+            { "id": "card-1", "name": "Sapphire", "outstandingMinor": 17000 }
+          ]
+        }
+      }
+    },
+    {
+      "name": "tombstone_propagation_prevents_resurrection",
+      "baseline": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-1", "amountMinor": 5000, "merchant": "Cafe" },
+            { "id": "tx-2", "amountMinor": 12000, "merchant": "Groceries" }
+          ]
+        }
+      },
+      "local": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-1", "__deleted": true },
+            { "id": "tx-2", "amountMinor": 12000, "merchant": "Groceries" }
+          ]
+        }
+      },
+      "remote": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-1", "amountMinor": 5000, "merchant": "Cafe" },
+            { "id": "tx-2", "amountMinor": 15000, "merchant": "Groceries" }
+          ]
+        }
+      },
+      "expected": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-1", "__deleted": true },
+            { "id": "tx-2", "amountMinor": 15000, "merchant": "Groceries" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "concurrent_edit_beats_tombstone",
+      "baseline": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-edit", "amountMinor": 5000, "merchant": "Cafe" }
+          ]
+        }
+      },
+      "local": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-edit", "__deleted": true }
+          ]
+        }
+      },
+      "remote": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-edit", "amountMinor": 6500, "merchant": "Bistro" }
+          ]
+        }
+      },
+      "expected": {
+        "formatVersion": 1,
+        "collections": {
+          "transactions": [
+            { "id": "tx-edit", "amountMinor": 6500, "merchant": "Bistro" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "preserves_unmodelled_and_valuation_collections",
+      "baseline": {
+        "formatVersion": 1,
+        "collections": {
+          "valuationSnapshots": [],
+          "goals": []
+        }
+      },
+      "local": {
+        "formatVersion": 1,
+        "collections": {
+          "valuationSnapshots": [
+            { "id": "vs-1", "profileId": "p1", "totalValueMinor": 500000, "totalCostMinor": 420000, "recordedAt": "2026-12-01T00:00:00Z" }
+          ],
+          "goals": []
+        }
+      },
+      "remote": {
+        "formatVersion": 1,
+        "collections": {
+          "valuationSnapshots": [],
+          "goals": [
+            { "id": "goal-1", "profileId": "p1", "title": "Emergency Fund", "targetMinor": 300000 }
+          ]
+        }
+      },
+      "expected": {
+        "formatVersion": 1,
+        "collections": {
+          "valuationSnapshots": [
+            { "id": "vs-1", "profileId": "p1", "totalValueMinor": 500000, "totalCostMinor": 420000, "recordedAt": "2026-12-01T00:00:00Z" }
+          ],
+          "goals": [
+            { "id": "goal-1", "profileId": "p1", "title": "Emergency Fund", "targetMinor": 300000 }
+          ]
+        }
+      }
+    }
+  ]
+}
