@@ -4,11 +4,11 @@ This document is the canonical specification for encrypted snapshot and document
 
 ## 1. Encryption & Authentication Envelope
 
-- **Snapshot Key Derivation**: Clients derive a 256-bit profile sync key from the account passphrase and the profile's `syncSalt` using PBKDF2-HMAC-SHA256 (`120000` iterations, 32-byte key).
+- **Snapshot Key Derivation**: Clients derive a 256-bit profile sync key from the account passphrase and the profile's `syncSalt` using PBKDF2-HMAC-SHA256 (`600000` iterations, 32-byte key).
 - **Recovery Key Wrapping**: Users can generate a client-side 256-bit random Recovery Key formatted for offline backup. The wrapped key material is stored on the server via `PUT /v1/auth/recovery-key` (`GET /v1/auth/recovery-key`) so password recovery (Email OTP + Recovery Key) can unwrap/re-wrap the sync key without losing historical encrypted snapshots.
 - **Snapshot AEAD Envelope**:
   - Cipher: AES-256-GCM
-  - Associated Data (AAD): `fingrow-sync-v1:{profileId}`
+  - Associated Data (AAD): `FinGrow:sync:v1:{profileId}`
   - JSON payload: `{ formatVersion: 1, iv: <base64 12 bytes>, ciphertext: <base64 ciphertext+tag> }`
 - **Out-of-Snapshot Document Storage**:
   - Snapshot `documents` records carry **metadata only** (`id`, `profileId`, `title`, `category`, `fileName`, `mimeType`, `sizeBytes`, `sha256`, `storageKind`, `renewalAt`, `notes`, `localPruned`, `syncedAt`, `createdAt`, `updatedAt`). Raw `fileData` / binary attachments MUST NOT be embedded in snapshots (enforced 3 MiB backend snapshot ceiling).
