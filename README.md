@@ -8,7 +8,8 @@
 - The master password and readable finance records are never sent to the backend.
 - Local development uses SQLite at `backend/data/fingrow-backend.sqlite`.
 - Vercel deployments use a persistent Turso Cloud database. Vercel's function filesystem is temporary, so the local SQLite file must not be used for hosted data.
-- Session tokens last 90 days. Users can keep using their local vault offline; an expired session only pauses sync until email verification succeeds again.
+- Session tokens are tracked as per-device sessions (`GET /v1/auth/sessions`, `DELETE /v1/auth/sessions/:id`) and support rotation via `POST /v1/auth/refresh`.
+- Document attachments are stored out-of-snapshot via `/v1/profiles/:id/documents` as client-encrypted envelopes (`encryptedEnvelope`) with metadata-only snapshots.
 
 ## Run locally
 
@@ -80,6 +81,16 @@ Vercel limits function requests and responses to 4.5 MB. The API applies a 4 MiB
 - `GET /v1/auth/export` — **Right to Data Portability (DPDP Act 2023 / GDPR Art. 20)**: exports user account, registered profiles, and consent audit logs in structured JSON format.
 - `GET /v1/profiles/:id/snapshot` — reads the zero-knowledge encrypted profile snapshot and revision.
 - `PUT /v1/profiles/:id/snapshot` — atomic writes with `expectedRevision` check; stale writes return `409 Conflict`.
+- `GET/PUT /v1/auth/recovery-key` — stores/fetches client-wrapped Recovery Key blobs for zero-knowledge Email OTP + Recovery Key account resets.
+- `GET /v1/auth/sessions`, `DELETE /v1/auth/sessions/:id`, `POST /v1/auth/refresh` — per-device session management and token rotation.
+- `GET/PUT /v1/profiles/:id/biometrics` — syncs per-profile fingerprint unlock preference across client devices.
+- `GET/POST /v1/profiles/:id/documents`, `GET/DELETE /v1/profiles/:id/documents/:docId` — out-of-snapshot encrypted document envelope storage.
+
+## Sync Protocol & Tests
+
+- Canonical specification: [SYNC_PROTOCOL.md](./SYNC_PROTOCOL.md)
+- Shared cross-platform test vectors: [sync-test-vectors.json](./sync-test-vectors.json)
+- Run backend integration tests: `npm test`
 
 ## Security & Compliance Architecture
 

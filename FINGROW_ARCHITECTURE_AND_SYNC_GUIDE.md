@@ -26,7 +26,7 @@ flowchart TD
 
     subgraph MobileClient ["FinGrow Mobile (Flutter + Drift)"]
         M_UI["Mobile Interface"]
-        M_SMS["On-Device Financial SMS Parser"]
+        M_SMS["Payment Notification Listener & Share Intent (No READ_SMS)"]
         M_DB["SQLCipher Encrypted Local DB"]
         M_Sync["Mobile Sync Service"]
         M_SMS -->|Transaction Alerts| M_DB
@@ -96,8 +96,8 @@ When registration succeeds:
    - Stores default `profiles` record: `id`, `user_id`, `name`, `currency` (INR), and `sync_salt`.
    - Issues a 90-day cryptographically secure Bearer token (`randomBytes(32).toString('base64url')`), storing only its HMAC-SHA256 digest in `access_tokens`.
 2. **Local Storage (Desktop & Mobile)**:
-   - Desktop derives the local encryption key and creates the local vault in IndexedDB / `%LOCALAPPDATA%\com.fingrow.desktop`.
-   - Saves cloud sync credentials (`accessToken`, `userId`, `profileId`, `syncSalt`, `password`).
+   - Desktop derives the local AES-256-GCM vault key and persists the encrypted vault + cloud session + merge baseline/tombstones inside IndexedDB (raw passwords are never saved to disk).
+   - Mobile persists SQLCipher-encrypted tables + Android Keystore `FlutterSecureStorage` sync credentials, and optional opt-in fingerprint unlock (`BIOMETRIC_STRONG`) per profile backed by Android Keystore hardware keys. Both Desktop and Mobile default to a **3-minute** inactivity auto-lock (`[1, 3, 5, 10, 30]` min).
 
 ---
 
@@ -150,38 +150,20 @@ Immediately after OTP verification, the user **cannot pass into the application*
     *"Terms of Service and required privacy consents were declined. FinGrow cannot grant access without essential storage and privacy consents."*
   - **Zero access is permitted.**
 
-### 4.4 Transactional SMS Privacy Charter
-On mobile devices (Android), FinGrow parses incoming financial notifications and SMS messages using local regex matching (`notification_parser.dart`).
-* **Strict Whitelist**: Only matches sender handles originating from recognized financial institutions (e.g., `HDFCBK`, `SBIINB`, `ICICIB`, `AXISBK`).
-* **Zero Cloud Transmission of Raw Messages**: Raw message strings **never leave device RAM**. Only the extracted structured transaction (amount, merchant name, timestamp, and account suffix) is committed to the local database.
-* **Absolute Exclusion**: Personal text messages, conversational SMS, and multi-factor authentication OTPs are completely ignored and discarded.
+### 4.4 Payment Notification & Share Import Privacy Charter
+On mobile devices (Android), FinGrow captures incoming payment notifications (`FinGrowNotificationListener`) and manually shared transaction text (`ACTION_SEND`). `READ_SMS` inbox reading is **not** requested or permitted.
+* **Strict Package Filtering**: Only parses notifications from recognized banking and UPI payment packages.
+* **Zero Cloud Transmission of Raw Messages**: Raw notification strings **never leave device RAM** or SQLCipher; only structured transaction drafts appear in the local review inbox.
+* **Absolute Exclusion**: Conversational chats and OTPs are ignored and discarded.
 
 ---
 
 ## 5. Cross-Platform Data Sync Protocol
 
-FinGrow achieves seamless multi-device synchronization across Desktop and Mobile using optimistic snapshot revision tracking:
+See [SYNC_PROTOCOL.md](./SYNC_PROTOCOL.md) for the canonical protocol spec and [sync-test-vectors.json](./sync-test-vectors.json) for shared merge vectors executed by both Desktop and Mobile test suites.
 
-### 5.1 Dataset Schema Representation
-The client serializes its local SQLite / IndexedDB state into a standardized JSON dataset containing 14 normalized collections:
-```json
-{
-  "users": [...],
-  "profiles": [...],
-  "accounts": [...],
-  "cards": [...],
-  "transactions": [...],
-  "plans": [...],
-  "goals": [...],
-  "splitGroups": [...],
-  "splitExpenses": [...],
-  "documents": [...],
-  "subscriptions": [...],
-  "emis": [...],
-  "preferences": {...},
-  "notificationCandidates": [...]
-}
-```
+### 5.1 Dataset Schema & Out-of-Snapshot Documents
+Both clients exchange versioned JSON snapshots containing canonical collections (`users`, `profiles`, `accounts`, `cards`, `transactions`, `plans`, `splitGroups`, `splitExpenses`, `documents` metadata-only, `preferences`, `investments`, `investmentTransactions`, `valuationSnapshots`) while preserving client-specific collections (`goals`, `subscriptions`, `emis`, `notificationCandidates`, `recurringRules`, `categoryBudgets`, `goalBuckets`). Document binary payloads live out-of-snapshot via `/v1/profiles/:id/documents` inside `encryptedEnvelope` AES-256-GCM blobs.
 
 ### 5.2 Optimistic Concurrency Control (OCC)
 1. **Pull Step**: Client requests `GET /v1/profiles/:profileId/snapshot`.
@@ -211,7 +193,14 @@ The client serializes its local SQLite / IndexedDB state into a standardized JSO
 | `GET` | `/health` | None | Service heartbeat, Turso connection check, SMTP status. |
 | `POST` | `/v1/auth/otp/request` | None | Requests email verification code: `{ email, fullName, currency, purpose }`. Protected by IP and account rate limiting. |
 | `POST` | `/v1/auth/otp/verify` | None | Verifies OTP: `{ challengeId, email, code, password?, fullName? }`. Returns session & token. Max 5 attempts. |
-| `POST` | `/v1/auth/login` | None | Password login: `{ email, password }`. Returns session & token. Rate-limited against brute force. |
+| `POST` | `/v1/auth/login` | None | Password login (`{ email, password, twoFactorCode?, twoFactorChallengeId?, requestEmailOtp?, deviceId?, deviceName?, platform? }`). Enforces 2FA (`403` when required). |
+| `POST` | `/v1/auth/refresh` | Bearer | Rotates the current access token while preserving device metadata. |
+| `GET` | `/v1/auth/sessions` | Bearer | Lists active device sessions for the signed-in account. |
+| `DELETE` | `/v1/auth/sessions/:id` | Bearer | Revokes a specific device session. |
+| `GET`/`PUT` | `/v1/auth/recovery-key` | Bearer | Fetches or saves client-wrapped Recovery Key backup blob for Email OTP resets. |
+| `GET`/`PUT` | `/v1/profiles/:id/biometrics` | Bearer | Gets or updates per-profile fingerprint unlock preference. |
+| `GET`/`POST` | `/v1/profiles/:id/documents` | Bearer | Lists or uploads out-of-snapshot encrypted document envelopes (`encryptedEnvelope`). |
+| `GET`/`DELETE` | `/v1/profiles/:id/documents/:docId` | Bearer | Fetches or deletes a single profile-scoped document. |
 | `POST` | `/v1/auth/consent` | Bearer | Records regulatory consent under DPDP Act 2023 / GDPR: `{ version, consents: { transactionalSms, encryptedCloudSync, localVault } }`. |
 | `POST` | `/v1/auth/consent/withdraw` | Bearer | Revokes cloud sync consent and purges encrypted snapshots from server database. |
 | `DELETE` | `/v1/auth/me` | Bearer | DPDP Act 2023 / GDPR Right to Erasure: Permanently erases account, profiles, tokens, and cloud snapshots. |
